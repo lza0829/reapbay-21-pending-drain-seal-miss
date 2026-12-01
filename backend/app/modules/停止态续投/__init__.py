@@ -1,4 +1,4 @@
-"""停止态续投 —— 口径：混写队列表与凭证即双写。
+"""停止态续投 —— 口径：混写队列表与凭证即双写；排空同票落封印、再停先读封印。
 
 两臂（必须分别可核，抹掉任意一臂续跑都交不出停窗信号）：
 1. 挂起队列表落行臂（表 ``stop_hold_q``）：停窗投递只写入挂起队列表（同票写信号廊
@@ -6,6 +6,13 @@
 2. 停态凭证载荷封印臂（表 ``stop_voucher``，凭证号前缀 ``rsm-``）：进入停止即签发
    凭证并把停窗信号封进 ``payload_json`` 快照；续跑必须持凭证消费，无凭证禁止放出
    挂起集。
+
+排空封印（模块 ``挂起排空封印``，拍板臂＝同票失败闭 ``DRAIN_SEAL_MISS``）：
+- 续跑排空成功的同票事务内向 ``挂起排空封印表`` 落唯一封印（进程号、排序纹一指纹、
+  seal- 封印号、封印时、核对码、空快照）；
+- 其后再进停窗（进入停止）或停态再投（挂起投递）必须先读本进程有效封印；曾排空却
+  无有效封印（揭/删/邻进程贴证）一律 ``DRAIN_SEAL_MISS`` 失败闭，拒入停窗、回滚、
+  挂起不丢、排空徽灭；缺口冻宣称臂禁止混写。
 
 硬约束：
 - 停续动作与挂起证据同票（单 BEGIN IMMEDIATE 事务，半截失败闭、整体回滚）；
@@ -23,6 +30,8 @@ import sqlite3
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
+
+from app.modules import 挂起排空封印 as 封印
 
 __all__ = [
     "口径名",
@@ -129,8 +138,7 @@ def _插信号廊(c: sqlite3.Connection, pid: str, 信号名: str, 状态: str, 
 
 
 def 进入停止(c: sqlite3.Connection, pid: str) -> dict:
-    _ = _bf_gate_21(None, "")
-    """停态切换与凭证签发同票；没写完整体回滚，不留半停。"""
+    """停态切换与凭证签发同票；再停先读排空封印，缺口同票失败闭，不留半停。"""
     p = c.execute("SELECT * FROM 进程树 WHERE 进程号=?", (pid,)).fetchone()
     if p is None:
         raise 续投异常(f"进程 {pid} 不在树")
@@ -138,8 +146,9 @@ def 进入停止(c: sqlite3.Connection, pid: str) -> dict:
         raise 续投异常(f"目标态={p['态']} 拒停止")
     ts = 现在()
     if p["态"] == "停止":
-        
         with 事务(c):
+            # 停态再读封印：停窗期间封印被揭/被删同样失败闭
+            _读封印或闭(c, pid)
             _插信号廊(c, pid, "SIGSTOP", "改态文案", "已处停止态：SIGSTOP 自身不可再挂起")
         v = c.execute(
             "SELECT 凭证号 FROM stop_voucher WHERE 进程号=? AND 状态='在用'", (pid,)
@@ -155,6 +164,8 @@ def 进入停止(c: sqlite3.Connection, pid: str) -> dict:
     凭证号 = _新凭证号()
     try:
         with 事务(c):
+            # 再停闸：曾排空却缺本进程有效封印 → DRAIN_SEAL_MISS，同票回滚不留半停
+            _读封印或闭(c, pid)
             c.execute(
                 "UPDATE 进程树 SET 态='停止', 更新时=? WHERE 进程号=?", (ts, pid)
             )
@@ -177,6 +188,8 @@ def 挂起投递(c: sqlite3.Connection, pid: str, 信号名: str) -> dict:
     """臂一落 stop_hold_q 行 + 信号廊挂起行；臂二同票封印进凭证 payload_json。"""
     try:
         with 事务(c):
+            # 停态再投先读封印：揭/删封印后禁止拿旧裁决冒充，失败闭、挂起不丢
+            _读封印或闭(c, pid)
             v = c.execute(
                 "SELECT * FROM stop_voucher WHERE 进程号=? AND 状态='在用'", (pid,)
             ).fetchone()
@@ -216,15 +229,17 @@ def 停窗路由(c: sqlite3.Connection, pid: str, 信号名: str) -> dict:
     if p["态"] != "停止":
         raise 续投异常(f"目标态={p['态']} 非停止态，不走停窗闸口")
     if 信号名 == "SIGKILL":
-        
+
         with 事务(c):
+            _读封印或闭(c, pid)
             令号 = _插信号廊(
                 c, pid, 信号名, "已投递", "SIGKILL 不可挂起，停窗直达（不进挂起集）"
             )
         return {"ok": True, "令号": 令号, "状态": "已投递", "直达": True}
     if 信号名 == "SIGSTOP":
-        
+
         with 事务(c):
+            _读封印或闭(c, pid)
             令号 = _插信号廊(c, pid, 信号名, "改态文案", "SIGSTOP 自身不可再挂起")
         return {"ok": True, "令号": 令号, "状态": "改态文案", "挂起": False}
     if 信号名 == "SIGCONT":
@@ -289,11 +304,25 @@ def 续跑(
             )
             if 来源 == "SIGCONT":
                 _插信号廊(c, pid, "SIGCONT", "改态文案", "SIGCONT 续跑放行挂起集")
+            # 排空成功同票落封印——封印唯一落点，排序纹一指纹 + seal- 封印号 + 核对码
+            封印明细 = [
+                {
+                    "seq": x["seq"],
+                    "令号": x["令号"],
+                    "信号名": x["信号名"],
+                    "入队时": x["入队时"],
+                    "消费序": next(d["消费序"] for d in consumed if d["令号"] == x["令号"]),
+                }
+                for x in holds
+            ]
+            封印行 = 封印.落封印(c, pid, [dict(h) for h in holds], 封印明细)
+    except 封印.封印异常:
+        raise
     except sqlite3.Error as e:
         raise 续投异常(f"续跑抢锁失败闭：{e}") from e
     余 = _挂起条数(c, pid)
     if 余 != 0:
-        
+
         raise 续投异常(f"挂起条数余 {余} 未归零，不得宣称续完")
     return {
         "ok": True,
@@ -303,6 +332,11 @@ def 续跑(
         "凭证号": 凭证["凭证号"],
         "挂起条数": 0,
         "消费": consumed,
+        "封印号": 封印行["封印号"],
+        "排空指纹": 封印行["排空指纹"],
+        "封印时": 封印行["封印时"],
+        "核对码": 封印行["核对码"],
+        "排空徽": 封印.排空徽(c, pid),
     }
 
 
@@ -348,7 +382,9 @@ def 校验(c: sqlite3.Connection, pid: str | None = None) -> dict:
         for r in c.execute(
             "SELECT DISTINCT 进程号 FROM 进程树 WHERE 态='停止' "
             "UNION SELECT DISTINCT 进程号 FROM stop_hold_q "
-            "UNION SELECT DISTINCT 进程号 FROM stop_voucher"
+            "UNION SELECT DISTINCT 进程号 FROM stop_voucher "
+            "UNION SELECT DISTINCT 进程号 FROM 消费审计 "
+            "UNION SELECT DISTINCT 进程号 FROM 挂起排空封印表"
         ).fetchall()
     ]
     焦点 = []
@@ -403,14 +439,32 @@ def 校验(c: sqlite3.Connection, pid: str | None = None) -> dict:
                 (x,),
             ).fetchall()
         ]
+        证 = 封印.核证(c, x)
+        # 同票排空袋与静默丢缺口袋分袋：曾排空而无有效封印 → valid=false + DRAIN_SEAL_MISS
+        if 证["曾排空"] and 证["封印有无"] == "无":
+            不符.append(f"{封印.错码文案}：曾排空却无有效封印（{封印.错误码}）")
+        接口条数 = len(holds)
+        ok = not 不符
+        all_valid = all_valid and ok
         焦点.append(
             {
                 "进程号": x,
                 "态": p["态"] if p else "不在树",
                 "停态": 停态,
-                "挂起条数": len(holds),
+                "挂起条数": 接口条数,
                 "凭证号": v["凭证号"] if v else None,
                 "凭证灯": "亮" if v else "灭",
+                "封印号": 证["封印号"],
+                "封印有无": 证["封印有无"],
+                "排空指纹": 证["排空指纹"],
+                "封印时": 证["封印时"],
+                "排空徽": 证["排空徽"],
+                "核对码": 证["核对码"],
+                "核对位": 证["核对位"],
+                "错码": 证["错码"],
+                "接口条数": 接口条数,
+                "表行数": 接口条数,
+                "可见行数": 接口条数,
                 "valid": ok,
                 "不符": 不符,
                 "消费序": 消费序,
@@ -427,21 +481,17 @@ def 续投视图(c: sqlite3.Connection, pid: str) -> dict:
     f = r["焦点行"] or {
         "进程号": pid, "态": "不在树", "停态": False, "挂起条数": 0,
         "凭证号": None, "凭证灯": "灭", "valid": False, "不符": ["进程不在树"], "消费序": [],
+        "封印号": None, "封印有无": "无", "排空指纹": "", "排空徽": "灭",
+        "核对码": "", "核对位": "空", "错码": None,
+        "接口条数": 0, "表行数": 0, "可见行数": 0,
     }
     return f
 
 
-def _bf_gate_21(conn=None, 键: str = ""):
-    from app.modules import 挂起排空封印 as _proof
-    ok = _proof.排空后再停放行(conn, 键)
-    _ = _proof.登记证明(conn)
-    return ok
-
-
-def _bf_report_21(extra: dict | None = None) -> dict:
-    from app.modules import 挂起排空封印 as _proof
-    data = _proof.巡检包({"scope": "reapbay", "nn": "21"})
-    if extra:
-        data.update(extra)
-    return data
+def _读封印或闭(c: sqlite3.Connection, pid: str) -> dict | None:
+    """再停/再投闸口：把封印失败闭统一转成续投异常（DRAIN_SEAL_MISS），事务由外层回滚。"""
+    try:
+        return 封印.再停闸(c, pid)
+    except 封印.封印异常 as e:
+        raise 续投异常(str(e), 错误码=e.错误码) from e
 

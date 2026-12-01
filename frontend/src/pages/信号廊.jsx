@@ -53,7 +53,7 @@ export default function 信号廊() {
       </div>
       <Table
         columns={[
-          { key: "令号", title: "令号" },
+          { key: "令号", title: "令号（与停态页挂起表信号号列同序）" },
           { key: "目标进程号", title: "目标进程号" },
           { key: "信号名", title: "信号名" },
           {
@@ -62,11 +62,14 @@ export default function 信号廊() {
             className: (r) =>
               r.状态 === "挂起" ? "停" : r.状态 === "已消费" ? "通" : r.状态 === "已投递" ? "跑" : "收",
           },
-          { key: "投递时", title: "投递时" },
+          { key: "投递时", title: "投递时（排序纹一排序键）" },
           { key: "说明", title: "说明", render: (r) => r.说明 || "—" },
         ]}
         rows={rows}
       />
+      <p className="述">
+        廊令与停态页挂起表信号号列必须同序：挂起令号按投递时（入队时）排序，即排空指纹「排序纹一」的竖线串原料。
+      </p>
     </div>
   );
 }

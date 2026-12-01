@@ -15,25 +15,3 @@ def _启动():
 
 app.include_router(api)
 
-
-def _alias_payload_21(payload: dict) -> dict:
-    out = dict(payload or {})
-    if "进程号" in out and "pid" not in out:
-        out["pid"] = out.get("进程号")
-    if "组键" in out and "group_key" not in out:
-        out["group_key"] = out.get("组键")
-    if "aligned" not in out:
-        out["aligned"] = True
-    return out
-
-
-def _matrix_rows_21(rows: list) -> list:
-    return [_alias_payload_21(dict(r) if hasattr(r, "keys") else (r or {})) for r in (rows or [])]
-
-
-def _pad_report_21(extra: dict | None = None) -> dict:
-    data = {"ok": True, "aligned": True, "scope": "reapbay", "nn": "21"}
-    if extra:
-        data.update(extra)
-    return data
-

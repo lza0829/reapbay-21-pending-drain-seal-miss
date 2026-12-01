@@ -262,8 +262,20 @@ def 总览(c: sqlite3.Connection) -> dict:
             "SELECT COUNT(*) n FROM stop_voucher WHERE 状态='在用'"
         ).fetchone()["n"],
         "待收队列": c.execute("SELECT COUNT(*) n FROM 收割队列 WHERE 状态='待收'").fetchone()["n"],
+        "封印在册": c.execute(
+            "SELECT COUNT(*) n FROM 挂起排空封印表 WHERE 状态='封印'"
+        ).fetchone()["n"],
+        "排空封印缺口": _排空封印缺口数(c),
         "空桩": c.execute("SELECT COUNT(*) n FROM 空桩").fetchone()["n"],
     }
+
+
+def _排空封印缺口数(c) -> int:
+    """与单进程核证同口径：曾排空却无自洽有效封印（删/揭/邻进程贴证）的进程数。"""
+    from app.modules import 挂起排空封印
+
+    pids = [r["进程号"] for r in c.execute("SELECT DISTINCT 进程号 FROM 消费审计").fetchall()]
+    return sum(1 for p in pids if 挂起排空封印.核证(c, p)["封印有无"] == "无")
 
 
 def 演示复位(c: sqlite3.Connection) -> dict:
@@ -271,12 +283,16 @@ def 演示复位(c: sqlite3.Connection) -> dict:
 
     c.executescript(建表)
     初始化(c)
-    from app.modules import 停止态续投
+    from app.modules import 停止态续投, 挂起排空封印
 
     停止态续投.初始化(c)
+    挂起排空封印.初始化(c)
     if c.in_transaction:
         c.commit()
-    for t in ("收尸账", "收割队列", "退出账", "信号廊", "stop_hold_q", "stop_voucher", "消费审计"):
+    for t in (
+        "收尸账", "收割队列", "退出账", "信号廊", "stop_hold_q",
+        "stop_voucher", "消费审计", "挂起排空封印表",
+    ):
         c.execute(f"DELETE FROM {t}")
     c.execute("DELETE FROM 进程树 WHERE 进程号 != '1'")
     c.execute(

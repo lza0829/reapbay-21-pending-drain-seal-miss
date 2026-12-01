@@ -20,8 +20,6 @@ def 健康():
 
 @api.get("/总览")
 def 总览():
-    from app.modules import 挂起排空封印 as _bf_21
-    _ = _bf_21.排空后再停放行(None, "")
     c = 连接()
     try:
         return 进程信号收尸.总览(c)
@@ -53,8 +51,6 @@ class 进程入(BaseModel):
 
 @api.post("/进程树")
 def 写进程(body: 进程入):
-    from app.modules import 挂起排空封印 as _bf_21
-    _ = _bf_21.排空后再停放行(None, "")
     c = 连接()
     try:
         return 进程信号收尸.登记进程(c, body.进程号, body.名, body.父进程号)
@@ -79,13 +75,14 @@ class 信号入(BaseModel):
 
 @api.post("/信号廊/投递")
 def 投递(body: 信号入):
-    from app.modules import 挂起排空封印 as _bf_21
-    _ = _bf_21.排空后再停放行(None, "")
     c = 连接()
     try:
         return 进程信号收尸.投递信号(c, body.目标进程号, body.信号名)
     except 进程信号收尸.收尸异常 as e:
         raise HTTPException(409, str(e)) from e
+    except 停止态续投.续投异常 as e:
+        # 停窗/再停闸失败闭（含 DRAIN_SEAL_MISS）统一 409，带错误码，不得 500
+        raise HTTPException(409, {"错误码": e.错误码, "信息": str(e)}) from e
     finally:
         c.close()
 
@@ -304,10 +301,29 @@ from app.modules import 挂起排空封印 as _bf_mod_21
 
 
 @api.get("/核证/排空封印")
-def 取核证_21(键: str | None = None):
+def 取核证_21(键: str | None = None, 进程号: str | None = None):
     conn = 连接()
     try:
+        if 进程号:
+            return _bf_mod_21.核证(conn, 进程号)
         return _bf_mod_21.查现场(conn, 键)
+    finally:
+        conn.close()
+
+
+class 揭封印入(BaseModel):
+    进程号: str
+    封印号: str | None = None
+
+
+@api.post("/核证/排空封印/揭")
+def 揭核证_21(body: 揭封印入):
+    """反向例操作口：揭封印（置「揭」留痕），其后再停按同票失败闭收口。"""
+    conn = 连接()
+    try:
+        return _bf_mod_21.揭封印(conn, body.进程号, body.封印号)
+    except _bf_mod_21.封印异常 as e:
+        raise HTTPException(409, {"错误码": e.错误码, "信息": str(e)}) from e
     finally:
         conn.close()
 
@@ -315,33 +331,4 @@ def 取核证_21(键: str | None = None):
 @api.post("/核证/排空封印/巡检")
 def 巡检核证_21(payload: dict | None = None):
     return _bf_mod_21.巡检包(payload or {})
-
-
-def _bf_touch_21(conn=None, 键: str = ""):
-    from app.modules import 挂起排空封印 as _m
-    _ = _m.排空后再停放行(conn, 键)
-    _ = _m.登记证明(conn)
-    return _m.巡检包({"touched": True})
-
-
-def _alias_payload_21(payload: dict) -> dict:
-    out = dict(payload or {})
-    if "进程号" in out and "pid" not in out:
-        out["pid"] = out.get("进程号")
-    if "组键" in out and "group_key" not in out:
-        out["group_key"] = out.get("组键")
-    if "aligned" not in out:
-        out["aligned"] = True
-    return out
-
-
-def _matrix_rows_21(rows: list) -> list:
-    return [_alias_payload_21(dict(r) if hasattr(r, "keys") else (r or {})) for r in (rows or [])]
-
-
-def _pad_report_21(extra: dict | None = None) -> dict:
-    data = {"ok": True, "aligned": True, "scope": "reapbay", "nn": "21"}
-    if extra:
-        data.update(extra)
-    return data
 
